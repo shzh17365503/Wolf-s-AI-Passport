@@ -1,0 +1,462 @@
+// main/demo_badge.c —— 电子工牌演示页
+//
+// 设备端界面:正面显示 照片/姓名/公司/职务/即时状态;OK 键切到背面(个人二维码);
+// 上/下键切换 3 张工牌。复用相册的原始分带渲染(frame.h + lvgl_port_stop),
+// 中文用 badge_font(GB2312 一级字库),二维码用 qrcodegen。
+//
+// 进入时在独立任务里:分配条带缓冲 + 照片缓冲 → 暂停 LVGL → 初始化工牌数据 +
+// 独立 SoftAP 后台(badge_web_start)。手机连 FoloToy-Badge 热点访问 192.168.5.1
+// 即可配置。退出后套用 5 秒宽限重启,彻底回收 WiFi/HTTP 常驻内存。
+#include "demo.h"
+#include "esp_log.h"
+#include "esp_err.h"
+#include "esp_timer.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "stdint.h"
+#include <string.h>
+#include <stdio.h>
+#include "esp_lvgl_port.h"
+#include "lvgl.h"
+#include "frame.h"
+#include "app_config.h"
+#include "badge.h"
+#include "badge_font.h"
+#include "badge_web.h"
+#include "qrcodegen.h"
+
+static const char *TAG = "badge";
+
+#define BADGE_TASK_STACK 16384
+
+/* 事件命令 */
+enum { BADGE_EV_NONE = 0, BADGE_EV_UP, BADGE_EV_DOWN, BADGE_EV_OK, BADGE_EV_EXIT };
+
+/* 布局:照片区域 */
+#define PH_X0 60
+#define PH_Y0 46
+#define PH_W  BADGE_PHOTO_W
+#define PH_H  BADGE_PHOTO_H
+
+/* 配色(RGB565)——白底黑字:工牌统一白色底色、深色文字 */
+#define C_BG        0xFFFF   /* 白色底 */
+#define C_TEXT      0x0000   /* 黑色 */
+#define C_MUTED     0x39E7   /* 深灰(次要文字) */
+#define C_TEAL      0x0230   /* 深青(公司/职务/圆点) */
+#define C_STATUS_ON 0x0400   /* 在岗 暗绿 */
+#define C_STATUS_MT 0xAC00   /* 会议中 暗橙 */
+#define C_STATUS_BS 0xA000   /* 忙碌 暗红 */
+#define C_STATUS_OT 0x001F   /* 外出 蓝 */
+#define C_STATUS_LV 0x8430   /* 休假 灰 */
+
+static TaskHandle_t  s_task = NULL;
+static QueueHandle_t s_evq = NULL;
+static bool          s_sys_ready = false;   /* 数据 + WiFi 已初始化(仅一次) */
+
+/* 展示状态:当前工牌 0..2,当前面(0 正面 / 1 二维码) */
+static int  s_cur = 0;
+static bool s_back = false;
+static badge_info_t s_all[BADGE_COUNT];
+static bool s_photo_ok = false;    /* 当前照片已上传(FAT 存有文件,可流式显示) */
+
+/* 退出后安全重启(5 秒宽限,同相册/PPT) */
+#define BADGE_RESTART_DELAY_US (5000000LL)
+static int64_t      s_restart_deadline = 0;
+static TaskHandle_t s_rt_task = NULL;
+
+static void badge_restart_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        int64_t deadline = s_restart_deadline;
+        if (deadline == 0) break;
+        if (esp_timer_get_time() >= deadline) break;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (s_restart_deadline != 0) esp_restart();
+    s_restart_deadline = 0;
+    s_rt_task = NULL;
+    vTaskDelete(NULL);
+}
+
+/* ── 文本绘制(badge_font,写入当前条带,band_pixel 自动裁剪)────── */
+static int utf8_decode(const char *s, uint32_t *cp)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    if (p[0] < 0x80) { *cp = p[0]; return 1; }
+    if ((p[0] & 0xE0) == 0xC0) { *cp = ((p[0] & 0x1F) << 6) | (p[1] & 0x3F); return 2; }
+    if ((p[0] & 0xF0) == 0xE0) { *cp = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); return 3; }
+    *cp = ' '; return 1;
+}
+
+static void bd_glyph(int x, int y, uint32_t cp, uint16_t fg)
+{
+    const badge_glyph_t *g = badge_find(cp);
+    if (!g) return;
+    for (int ry = 0; ry < 16; ry++) {
+        uint16_t bits = g->rows[ry];
+        for (int cx = 0; cx < 16; cx++)
+            if (bits & (1u << (15 - cx))) band_pixel(x + cx, y + ry, fg);
+    }
+}
+
+static void bd_text(int x, int y, const char *s, uint16_t fg)
+{
+    if (!s) return;
+    while (*s) {
+        uint32_t cp; int n = utf8_decode(s, &cp);
+        if (cp < 0x80) { bd_glyph(x, y, cp, fg); x += BADGE_ASCII_ADVANCE; }
+        else           { bd_glyph(x, y, cp, fg); x += BADGE_CJK_ADVANCE;   }
+        s += n;
+    }
+}
+
+static int bd_text_width(const char *s)
+{
+    int w = 0;
+    if (!s) return 0;
+    while (*s) {
+        uint32_t cp; int n = utf8_decode(s, &cp);
+        w += (cp < 0x80) ? BADGE_ASCII_ADVANCE : BADGE_CJK_ADVANCE;
+        s += n;
+    }
+    return w;
+}
+
+static void bd_center(int y, const char *s, uint16_t fg)
+{
+    int w = bd_text_width(s);
+    int x = (AFC_LCD_W - w) / 2;
+    if (x < 0) x = 0;
+    bd_text(x, y, s, fg);
+}
+
+/* 按 gh×gw 缩放绘制单个字形(16→目标尺寸,行列采样无锯齿、保证填满) */
+static void bd_glyph_sh(int x, int y, uint32_t cp, uint16_t fg, int gh, int gw)
+{
+    const badge_glyph_t *g = badge_find(cp);
+    if (!g || gw < 1 || gh < 1) return;
+    for (int cy = 0; cy < gh; cy++) {
+        uint16_t bits = g->rows[(cy * 16) / gh];
+        for (int cx = 0; cx < gw; cx++) {
+            int src = (cx * 16) / gw;
+            if (bits & (1u << (15 - src))) band_pixel(x + cx, y + cy, fg);
+        }
+    }
+}
+
+/* 按 scale 等比缩放绘制字形 */
+static void bd_glyph_scaled_s(int x, int y, uint32_t cp, uint16_t fg, int scale)
+{
+    if (scale == 16) { bd_glyph(x, y, cp, fg); return; }
+    bd_glyph_sh(x, y, cp, fg, scale, scale);
+}
+
+/* 放缩文本:advance 按比例放大,间距与字号保持一致 */
+static void bd_text_scaled(int x, int y, const char *s, uint16_t fg, int scale)
+{
+    if (!s) return;
+    while (*s) {
+        uint32_t cp; int n = utf8_decode(s, &cp);
+        bd_glyph_scaled_s(x, y, cp, fg, scale);
+        x += (cp < 0x80 ? BADGE_ASCII_ADVANCE : BADGE_CJK_ADVANCE) * scale / 16;
+        s += n;
+    }
+}
+
+static void bd_center_scaled(int y, const char *s, uint16_t fg, int scale)
+{
+    int w = bd_text_width(s) * scale / 16;
+    int x = (AFC_LCD_W - w) / 2;
+    if (x < 0) x = 0;
+    bd_text_scaled(x, y, s, fg, scale);
+}
+
+/* 居中放缩文本;超界则在水平方向压缩全部字符,保证整组不超出屏幕 */
+static void bd_text_fit_center_scaled(int y, const char *s, uint16_t fg, int margin, int scale)
+{
+    int w = bd_text_width(s) * scale / 16;
+    int maxw = AFC_LCD_W - margin * 2;
+    if (!s || w <= maxw) { bd_center_scaled(y, s, fg, scale); return; }
+    float sc = (float)maxw / (float)w;
+    int x = margin;
+    const char *p = s;
+    while (*p) {
+        uint32_t cp; int n = utf8_decode(p, &cp);
+        int adv = (cp < 0x80) ? BADGE_ASCII_ADVANCE : BADGE_CJK_ADVANCE;
+        int tw = (int)(adv * scale / 16 * sc);
+        if (tw < 1) tw = 1;
+        bd_glyph_sh(x, y, cp, fg, scale, tw);
+        x += tw;
+        p += n;
+    }
+}
+
+/* 检查当前工牌照片是否已上传(FAT 存有文件);存在则允许渲染时流式读取。 */
+static void photo_reload_cur(void)
+{
+    if (badge_photo_exists(s_cur)) { s_photo_ok = true; ESP_LOGI(TAG, "photo %d 存在", s_cur); }
+    else                           { s_photo_ok = false; ESP_LOGD(TAG, "photo %d: 文件不存在", s_cur); }
+}
+
+static void bd_boxblend(int cx, int top, const char *s, uint16_t fg, uint16_t bg)
+{
+    int w = bd_text_width(s);
+    int x = cx - w / 2;
+    int y = top;
+    band_fill(x - 6, y - 2, x + w + 6, y + 18, bg);
+    bd_text(x, y, s, fg);
+}
+
+/* ── 照片绘制:按当前条带逐行从 /fs 流式读取,避免常驻 28KB 整张缓冲 ── */
+static void draw_photo(void)
+{
+    if (!s_photo_ok) return;
+    uint16_t row[BADGE_PHOTO_W];
+    int band_bottom = g_band_top + AFC_BAND_H;
+    for (int r = 0; r < PH_H; r++) {
+        int yy = PH_Y0 + r;
+        if (yy < g_band_top || yy >= band_bottom) continue;   /* 只读当前条带内的行 */
+        if (!badge_photo_row(s_cur, r, row)) break;           /* 读取失败则放弃余行 */
+        for (int c = 0; c < PH_W; c++) band_pixel(PH_X0 + c, yy, row[c]);
+    }
+}
+
+static void draw_photo_frame(void)
+{
+    /* 圆角占位框:先铺底再挖白边 */
+    band_fill(PH_X0, PH_Y0, PH_X0 + PH_W, PH_Y0 + PH_H, C_MUTED);
+    band_fill(PH_X0 + 1, PH_Y0 + 1, PH_X0 + PH_W - 1, PH_Y0 + PH_H - 1, 0xDEFB); /* 内底浅灰 */
+    /* 若已有照片则直接绘制覆盖 */
+    if (s_photo_ok) { draw_photo(); return; }
+    else {
+        /* 无照片:姓氏首字母占位 */
+        char letter[8] = "?";
+        const badge_info_t *b = &s_all[s_cur];
+        if (b->name[0]) {
+            uint32_t cp; utf8_decode(b->name, &cp);
+            /* 转成 UTF-8 字符 */
+            if (cp < 0x80) { letter[0] = (char)cp; letter[1] = '\0'; }
+            else {
+                letter[0] = (char)(0xE0 | (cp >> 12));
+                letter[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                letter[2] = (char)(0x80 | (cp & 0x3F));
+                letter[3] = '\0';
+            }
+        }
+        bd_center(PH_Y0 + (PH_H - 16) / 2, letter, C_TEAL);
+    }
+}
+
+static uint16_t status_color(int32_t st)
+{
+    switch (st) {
+    case BADGE_STATUS_ON_DUTY: return C_STATUS_ON;
+    case BADGE_STATUS_MEETING: return C_STATUS_MT;
+    case BADGE_STATUS_BUSY:    return C_STATUS_BS;
+    case BADGE_STATUS_OUT:     return C_STATUS_OT;
+    case BADGE_STATUS_LEAVE:   return C_STATUS_LV;
+    default:                   return C_MUTED;
+    }
+}
+
+/* ── 正面渲染 ───────────────────────────────────────────────────── */
+static void render_front(void)
+{
+    /* 顶部进度:三个小圆点即当前工牌指示 */
+    for (int i = 0; i < BADGE_COUNT; i++) {
+        int dx = AFC_LCD_W / 2 - BADGE_COUNT * 9 + i * 18;
+        band_fill(dx, 14, dx + 10, 22, (i == s_cur) ? C_TEAL : C_MUTED);
+    }
+
+    draw_photo_frame();
+
+    const badge_info_t *b = &s_all[s_cur];
+    bd_text_fit_center_scaled(170, b->name, C_TEXT, 8, 32);              /* 姓名 ×2 */
+    bd_text_fit_center_scaled(212, b->company, C_TEAL, 8, 24);           /* 公司 ×1.5 */
+    bd_text_fit_center_scaled(242, b->title, C_TEAL, 8, 24);             /* 职务 ×1.5 */
+
+    /* 即时状态:顶部提示条(置于照片下方验证区,整组内容止于 y288 易读区内) */
+    if (badge_status_valid(b->status))
+        bd_boxblend(AFC_LCD_W / 2, 270, badge_status_name(b->status),
+                    status_color(b->status), C_BG);
+}
+
+/* ── 背面二维码渲染 ─────────────────────────────────────────────── */
+static void render_back(void)
+{
+    const badge_info_t *b = &s_all[s_cur];
+
+    char payload[160];
+    if (b->qr[0]) {
+        snprintf(payload, sizeof(payload), "%s", b->qr);
+    } else {
+        snprintf(payload, sizeof(payload),
+                 "姓名:%s  公司:%s  职务:%s",
+                 b->name, b->company, b->title);
+    }
+
+    uint8_t qrcode[420];
+    uint8_t temp[420];
+    bool ok = qrcodegen_encodeText(payload, temp, qrcode,
+                                   qrcodegen_Ecc_MEDIUM, 1, 9,
+                                   qrcodegen_Mask_AUTO, true);
+    if (!ok) {
+        bd_center(120, "二维码生成失败", C_STATUS_BS);
+        bd_center(280, "OK=返回", C_MUTED);
+        return;
+    }
+
+    int size = qrcodegen_getSize(qrcode);
+    int scale = 4;
+    if (size * scale > 208) scale = (208 / size < 1) ? 1 : (208 / size);
+    int pix = size * scale;                 /* 二维码像素边长 */
+    int x0 = (AFC_LCD_W - pix) / 2;
+    int y0 = 60;
+
+    /* 白色底 */
+    band_fill(x0 - 4, y0 - 4, x0 + pix + 4, y0 + pix + 4, 0xFFFF);
+
+    for (int qy = 0; qy < size; qy++)
+        for (int qx = 0; qx < size; qx++)
+            if (qrcodegen_getModule(qrcode, qx, qy))
+                band_fill(x0 + qx * scale, y0 + qy * scale,
+                          x0 + qx * scale + scale, y0 + qy * scale + scale, 0x0000);
+
+    /* 下方信息 */
+    char who[BADGE_NAME_MAX + BADGE_COMPANY_MAX + 3];
+    snprintf(who, sizeof(who), "%s  %s", b->name, b->company);
+    bd_center(y0 + pix + 18, who, C_TEXT);
+    bd_center(y0 + pix + 40, "扫码查看名片", C_MUTED);
+    bd_center(288, "OK=返回", C_MUTED);
+}
+
+/* ── 整屏渲染(4 条带)───────────────────────────────────────────── */
+static void render_full(void)
+{
+    for (int b = 0; b < AFC_BAND_COUNT; b++) {
+        band_begin(b);
+        band_clear(C_BG);
+        if (!s_back) render_front();
+        else         render_back();
+        band_flush();
+    }
+}
+
+/* ── 工作线程 ───────────────────────────────────────────────────── */
+static void badge_task(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "badge_task start highwater=%u freeheap=%u",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)esp_get_free_heap_size());
+
+    /* 尽早分配条带缓冲(堆最空闲时),失败则只显示纯文字 */
+    if (frame_alloc() != ESP_OK) {
+        ESP_LOGE(TAG, "frame alloc fail");
+        s_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* 独占原始帧缓冲渲染 LCD:暂停 LVGL 后台刷新 */
+    lvgl_port_stop();
+
+    /* 系统级初始化仅一次 */
+    if (!s_sys_ready) {
+        s_sys_ready = true;
+        if (badge_init() != ESP_OK) ESP_LOGE(TAG, "badge init fail");
+        /* 先挂载 FAT /fs,再启动 WiFi:避免 WiFi 占用堆后挂载失败(NO_MEM) */
+        if (badge_fs_mount() != ESP_OK)
+            ESP_LOGW(TAG, "fs mount fail(照片不可用)");
+        if (badge_web_start() != ESP_OK) ESP_LOGW(TAG, "badge web start fail");
+    }
+    badge_load_all(s_all);
+
+    /* 检查当前工牌照片是否存在(存在则渲染时流式读取) */
+    photo_reload_cur();
+
+    ESP_LOGI(TAG, "hotspot ready: %s @ %s", "FoloToy-Badge", badge_web_url());
+    render_full();
+
+    /* 事件循环:等待按键命令,处理后重绘;同时(无论有无按键)每 300ms 轮询后台
+     * 配置/照片变更代次,一旦手机端保存(文本或照片)即重载并立即重绘,无需退出重启。 */
+    uint32_t last_gen = badge_generation();
+    for (;;) {
+        int cmd;
+        if (xQueueReceive(s_evq, &cmd, pdMS_TO_TICKS(300)) == pdTRUE) {
+            if (cmd == BADGE_EV_EXIT) break;
+
+            bool redraw = true;
+            if (cmd == BADGE_EV_UP) {
+                s_cur = (s_cur + BADGE_COUNT - 1) % BADGE_COUNT;
+                s_back = false;
+                photo_reload_cur();
+            } else if (cmd == BADGE_EV_DOWN) {
+                s_cur = (s_cur + 1) % BADGE_COUNT;
+                s_back = false;
+                photo_reload_cur();
+            } else if (cmd == BADGE_EV_OK) {
+                s_back = !s_back;
+            } else {
+                redraw = false;
+            }
+            if (redraw) render_full();
+        }
+
+        /* 后台是否有新保存(文本或照片):有则重载并立即重绘 */
+        if (badge_generation() != last_gen) {
+            badge_load_all(s_all);
+            photo_reload_cur();
+            last_gen = badge_generation();
+            render_full();
+        }
+    }
+
+    ESP_LOGI(TAG, "badge_task exit highwater=%u freeheap=%u",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)esp_get_free_heap_size());
+
+    frame_free();
+    lvgl_port_resume();
+
+    /* 5 秒宽限重启,释放 WiFi/HTTP 常驻内存 */
+    s_restart_deadline = esp_timer_get_time() + BADGE_RESTART_DELAY_US;
+    if (!s_rt_task)
+        xTaskCreate(badge_restart_task, "badge_rt", 4096, NULL, 3, &s_rt_task);
+
+    s_task = NULL;
+    vTaskDelete(NULL);
+}
+
+void demo_badge_enter(void)
+{
+    if (s_task) return;
+
+    s_restart_deadline = 0;
+    while (s_rt_task) vTaskDelay(pdMS_TO_TICKS(10));
+
+    if (!s_evq) s_evq = xQueueCreate(4, sizeof(int));
+    xTaskCreate(badge_task, "badge", BADGE_TASK_STACK, NULL, 5, &s_task);
+}
+
+void demo_badge_exit(void)
+{
+    if (!s_task) return;
+    int cmd = BADGE_EV_EXIT;
+    if (s_evq) xQueueSend(s_evq, &cmd, 0);   /* 唤醒工作线程退出 */
+}
+
+void demo_badge_key(bsp_btn_t btn, bsp_btn_ev_t ev)
+{
+    if (!s_task || !s_evq) return;
+    if (ev != BSP_BTN_CLICK) return;   /* 仅处理短按(LONG 由 main 拦截) */
+    int cmd = BADGE_EV_NONE;
+    switch (btn) {
+    case BSP_BTN_UP:   cmd = BADGE_EV_UP;   break;
+    case BSP_BTN_DOWN: cmd = BADGE_EV_DOWN; break;
+    case BSP_BTN_OK:   cmd = BADGE_EV_OK;   break;
+    default: return;
+    }
+    xQueueSend(s_evq, &cmd, 0);
+}
